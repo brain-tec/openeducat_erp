@@ -51,6 +51,74 @@ class OpParent(models.Model):
             self.mobile = self.name.phone
             self.email = self.name.email
 
+    def _check_parent_logins(self):
+        """A parent login must be a portal user who is not a student.
+
+        Staff (internal) users and student logins can only be linked by an
+        administrator with Access Rights: the parent record changes the
+        login (archive, children), and other roles must not reach those
+        accounts through it.
+        """
+        if self.env.su or self.env.user.has_group('base.group_erp_manager'):
+            return
+        users = self.mapped('user_id')
+        if not users:
+            return
+        student_logins = self.env['op.student'].sudo().with_context(
+            active_test=False).search([('user_id', 'in', users.ids)]).user_id
+        for user in users.sudo():
+            if not user.share or user in student_logins:
+                raise ValidationError(_(
+                    "%(user)s cannot be the login of a parent. Choose the "
+                    "parent's own portal user or create one.", user=user.name))
+
+    def _cascade_logins(self):
+        """Logins the parent record may archive or restore: portal users
+        that are not student logins."""
+        users = self.mapped('user_id').sudo().with_context(active_test=False)
+        students = self.env['op.student'].sudo().with_context(
+            active_test=False).search([('user_id', 'in', users.ids)]).user_id
+        return users.filtered(lambda u: u.share and u not in students)
+
+    def _child_logins(self):
+        """Logins copied to the parent login's children: the portal logins
+        of the parent's students. Internal users are never added."""
+        return self.sudo().student_ids.user_id.filtered('share')
+
+    def _check_parent_contacts(self):
+        """The contact that gets a parent login must be the parent's own.
+
+        Contacts of companies, students, faculty, employees and internal
+        users are refused: a portal login on such a contact would sign in as
+        that person. Only an administrator with Access Rights can do it.
+        """
+        if self.env.su or self.env.user.has_group('base.group_erp_manager'):
+            return
+        partners = self.mapped('name').sudo()
+        if not partners:
+            return
+        ids = partners.ids
+        no_archived = {'active_test': False}
+        taken = (
+            self.env['op.student'].sudo().with_context(**no_archived).search(
+                [('partner_id', 'in', ids)]).partner_id
+            | self.env['op.faculty'].sudo().with_context(**no_archived).search(
+                [('partner_id', 'in', ids)]).partner_id
+            | self.env['hr.employee'].sudo().with_context(**no_archived).search(
+                [('work_contact_id', 'in', ids)]).work_contact_id
+            | self.env['res.users'].sudo().with_context(**no_archived).search(
+                [('partner_id', 'in', ids), ('share', '=', False)]).partner_id
+            | self.env['res.company'].sudo().with_context(**no_archived).search(
+                [('partner_id', 'in', ids)]).partner_id
+        )
+        for partner in partners:
+            if partner.is_company or partner in taken:
+                raise ValidationError(_(
+                    "%(contact)s cannot get a parent login: this contact "
+                    "belongs to a company, student, faculty, employee or "
+                    "internal user. Choose or create the parent's own "
+                    "contact.", contact=partner.display_name))
+
     def _sync_children(self):
         """Make the parent login's child_ids match the logins of its students."""
         # Skip entirely when none of the parents have a login: there is
@@ -61,7 +129,7 @@ class OpParent(models.Model):
         for rec in self:
             if rec.user_id:
                 rec.user_id.sudo().child_ids = [
-                    (6, 0, rec.student_ids.user_id.ids)]
+                    (6, 0, rec._child_logins().ids)]
         # Targeted cache invalidation: only the child_ids field on the users
         # we actually wrote to, so bulk operations stay cheap.
         touched_users.invalidate_recordset(['child_ids'])
@@ -118,12 +186,15 @@ class OpParent(models.Model):
             if record.name and not record.name.is_parent:
                 record.name.is_parent = True
 
+        res._check_parent_logins()
         res._sync_children()
         return res
 
     def write(self, vals):
         old_users = self.user_id if 'user_id' in vals else self.env['res.users']
         res = super(OpParent, self).write(vals)
+        if 'user_id' in vals:
+            self._check_parent_logins()
         if 'student_ids' in vals or 'user_id' in vals:
             # a login that is no longer this parent's loses its children
             dropped = old_users - self.user_id
@@ -133,15 +204,17 @@ class OpParent(models.Model):
         if 'active' in vals:
             # Cascade archive/unarchive to the parent's login, so an archived
             # parent cannot keep signing in and seeing the (former) children.
+            # Only portal parent logins: staff and student accounts are never
+            # archived or restored through a parent record.
             touched_users = self.env['res.users']
             for rec in self:
-                if not rec.user_id:
+                if not rec.user_id or rec.user_id not in rec._cascade_logins():
                     continue
                 touched_users |= rec.user_id
                 if vals['active']:
                     rec.user_id.sudo().write({
                         'active': True,
-                        'child_ids': [(6, 0, rec.student_ids.user_id.ids)],
+                        'child_ids': [(6, 0, rec._child_logins().ids)],
                     })
                 else:
                     rec.user_id.sudo().write({
@@ -163,6 +236,7 @@ class OpParent(models.Model):
         template = self.env.ref('openeducat_parent.parent_template_user')
         users_res = self.env['res.users'].sudo()
         for record in self:
+            record._check_parent_contacts()
             partner = record.name
             if not (partner.email or record.email):
                 raise ValidationError(_('Update parent email id first.'))
@@ -202,6 +276,12 @@ class OpStudent(models.Model):
 
     parent_ids = fields.Many2many('op.parent', string='Parent')
 
+    def _get_login_owners(self, users):
+        """A parent's login is never also a student login."""
+        parents = self.env['op.parent'].sudo().with_context(
+            active_test=False).search([('user_id', 'in', users.ids)])
+        return super()._get_login_owners(users) | parents.user_id
+
     @api.model_create_multi
     def create(self, vals):
         res = super(OpStudent, self).create(vals)
@@ -210,12 +290,16 @@ class OpStudent(models.Model):
 
     def write(self, vals):
         track = 'parent_ids' in vals or 'user_id' in vals
-        old_parents = self.parent_ids if track else self.env['op.parent']
+        # A login change alone re-syncs the student's parents with sudo: a
+        # user who may edit students does not always have access to parent
+        # records. Changing the parents themselves keeps the normal access.
+        students = self if 'parent_ids' in vals else self.sudo()
+        old_parents = students.parent_ids if track else self.env['op.parent']
         res = super(OpStudent, self).write(vals)
         if track:
             # Re-sync parents the student left and parents it now has, so a
             # new / changed / removed student login reaches the parent LOGIN.
-            (old_parents | self.parent_ids)._sync_children()
+            (old_parents | students.parent_ids)._sync_children()
         return res
 
     def unlink(self):
